@@ -123,9 +123,37 @@ def calculate_float_quantization_params(
         scale = fns.log2(scale)
         scale = fns.ceil(scale)
         scale = fns.clip(scale, -127, 127)
+        if config.mode == CompressWeightsMode.MXFP4:
+            scale = _search_mxfp4_scale_exponent(weight, scale, reduction_axes)
         scale = 2**scale
 
     return scale
+
+
+def _search_mxfp4_scale_exponent(weight: Tensor, exponent: Tensor, reduction_axes: ReductionAxes) -> Tensor:
+    """
+    Selects the E8M0 scale exponent for MXFP4 by minimizing the weight quantization MSE.
+
+    The ceil-rounded exponent k is the smallest one that represents the absolute maximum of the group without
+    clipping, but it maps the absolute maximum somewhere in (3, 6], so a part of the E2M1 grid can stay unused.
+    Exponent k - 1 halves the grid step at the cost of saturating the values above 3 * 2**k to 6 * 2**(k - 1).
+    Exponent k + 1 is never better than k: on the [-6 * 2**k, 6 * 2**k] range its grid is a subset of the grid of k.
+    Hence, for every group, the one of {k, k - 1} with the lowest squared quantization error is selected.
+
+    :param weight: Weight tensor of float32 type, already reshaped for grouped quantization.
+    :param exponent: Ceil-rounded and clipped scale exponent k.
+    :param reduction_axes: Axes along which the quantization groups are formed.
+    :return: Selected scale exponent.
+    """
+    candidates = [exponent, fns.clip(exponent - 1, -127, 127)]
+    errors = []
+    for candidate in candidates:
+        candidate_scale = 2**candidate
+        norm_weight = _calculate_normalized_weight(weight, candidate_scale)
+        quantized_weight = _calculate_float_quantized_weight(norm_weight, TensorDataType.f4e2m1)
+        errors.append(fns.sum((quantized_weight * candidate_scale - weight) ** 2, axis=reduction_axes, keepdims=True))
+    # Strict comparison keeps the ceil-rounded exponent on ties
+    return fns.where(errors[1] < errors[0], candidates[1], candidates[0])
 
 
 def do_float_dequantization(compressed_weight: CompressedWeight, reduction_axis: int = -1) -> Tensor:

@@ -586,6 +586,33 @@ def _build_integer_quantization_model(
     return partial(_infer_ov_model, ov_model_params, compiled_model)
 
 
+def _build_mxfp4_scale_exponent_search(
+    weight: Node, exponent: Node, reduction_axes: ReductionAxes, divide_op: Callable
+) -> Node:
+    """
+    Builds the subgraph selecting the MXFP4 E8M0 scale exponent with the lowest weight quantization MSE among
+    {k, k - 1}, where k is the ceil-rounded exponent. Must be aligned with the reference implementation in
+    nncf.quantization.algorithms.weight_compression.weight_lowering._search_mxfp4_scale_exponent.
+
+    :param weight: Weight node of f32 type, already reshaped for grouped quantization.
+    :param exponent: Ceil-rounded and clamped scale exponent node.
+    :param reduction_axes: Axes along which the quantization groups are formed.
+    :param divide_op: Division operation to use.
+    :return: Selected scale exponent node.
+    """
+    two = opset.constant(2.0, ov.Type.f32)
+    candidates = [exponent, opset.clamp(opset.subtract(exponent, opset.constant(1.0, ov.Type.f32)), -127.0, 127.0)]
+    errors = []
+    for candidate in candidates:
+        candidate_scale = opset.power(two, candidate)
+        quantized_weight = convert_op(divide_op(weight, candidate_scale), ov.Type.f4e2m1)
+        quantized_weight = opset.multiply(convert_op(quantized_weight, ov.Type.f32), candidate_scale)
+        error = opset.subtract(quantized_weight, weight)
+        errors.append(opset.reduce_sum(opset.multiply(error, error), reduction_axes=reduction_axes, keep_dims=True))
+    # Strict comparison keeps the ceil-rounded exponent on ties
+    return opset.select(opset.less(errors[1], errors[0]), candidates[1], candidates[0])
+
+
 @cache_results(OV_MODEL_CACHE)
 def _build_float_quantization_model(
     config: WeightCompressionConfig,
@@ -659,6 +686,8 @@ def _build_float_quantization_model(
             scale = opset.log(scale) / opset.log(opset.constant(2.0, ov.Type.f32))
             scale = opset.ceil(scale)
             scale = opset.clamp(scale, -127.0, 127.0)
+            if config.mode == CompressWeightsMode.MXFP4:
+                scale = _build_mxfp4_scale_exponent_search(weight, scale, reduction_axes, divide_op)
             scale = opset.power(opset.constant(2.0, ov.Type.f32), scale)
 
     compressed_weight = divide_op(weight, scale)
